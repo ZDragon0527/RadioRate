@@ -102,9 +102,33 @@ export function parseResponse(xml) {
     warnings.push(`totalCount(${totalCount})보다 수신 항목(${stations.length})이 적음 — 페이지 파라미터 확인 필요`);
   }
   if (stations.length === 0) {
-    throw new Error('응답에 측정값(<item>)이 없습니다.');
+    throw new Error(`응답에 측정값(<item>)이 없습니다. [응답 구조: ${describeResponse(xml)}]`);
   }
   return { stations, warnings };
+}
+
+// 측정값이 없을 때 원인을 볼 수 있도록 응답의 "구조"만 요약한다.
+// 본문 값은 인증키가 섞일 수 있어 남기지 않고, 결과 코드·건수·태그 이름만 기록한다.
+export function describeResponse(body) {
+  const text = String(body ?? '');
+  const trimmed = text.trim();
+  const parts = [`${text.length}자`];
+  if (!trimmed) return parts.concat('빈 본문').join(', ');
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const obj = JSON.parse(trimmed);
+      parts.push(`JSON 최상위 키=${Object.keys(obj).slice(0, 10).join('/') || '(없음)'}`);
+    } catch { parts.push('JSON 형태지만 해석 실패'); }
+    return parts.join(', ');
+  }
+  if (/^<!doctype html|^<html/i.test(trimmed)) parts.push('HTML 페이지');
+  for (const tag of ['resultCode', 'resultMsg', 'totalCount', 'numOfRows', 'pageNo']) {
+    const v = firstTag(text, tag);
+    if (v != null) parts.push(`${tag}=${v.slice(0, 60)}`);
+  }
+  const tags = [...new Set([...text.matchAll(/<([A-Za-z][\w:-]*)[\s>/]/g)].map(m => m[1]))];
+  parts.push(`태그=${tags.slice(0, 25).join(',') || '(없음)'}`);
+  return parts.join(', ');
 }
 
 function buildUrl(endpoint, serviceKey, genName) {
