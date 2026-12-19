@@ -121,7 +121,16 @@ export function describeResponse(body) {
     } catch { parts.push('JSON 형태지만 해석 실패'); }
     return parts.join(', ');
   }
-  if (/^<!doctype html|^<html/i.test(trimmed)) parts.push('HTML 페이지');
+  if (/^<!doctype html|^<html/i.test(trimmed)) {
+    // 점검 안내 같은 HTML 페이지: 제목·머리글·시각 문구만 남긴다.
+    const plain = s => s.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+    parts.push('HTML 페이지');
+    for (const tag of ['title', 'h1', 'h2', 'time']) {
+      const found = [...text.matchAll(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, 'g'))]
+        .map(m => plain(decodeXmlEntities(m[1]))).filter(Boolean).slice(0, 3);
+      if (found.length) parts.push(`${tag}=${found.join(' | ')}`);
+    }
+  }
   for (const tag of ['resultCode', 'resultMsg', 'totalCount', 'numOfRows', 'pageNo']) {
     const v = firstTag(text, tag);
     if (v != null) parts.push(`${tag}=${v.slice(0, 60)}`);
