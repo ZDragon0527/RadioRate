@@ -54,7 +54,8 @@ jobs:
         id: collect
         env:
           RADIORATE_SERVICE_KEY: ${{ secrets.RADIORATE_SERVICE_KEY }}
-        # Only exit 2 means a valid fallback JSON was written after all plants failed.
+        # Exit 2 or 3 means a valid fallback JSON was written after all plants failed
+        # (3 = every plant returned the provider's scheduled-maintenance notice: no alert).
         # Unexpected errors (including output-file errors) must stop publishing.
         run: |
           status=0
@@ -62,6 +63,7 @@ jobs:
           case "$status" in
             0) echo "result=success" >> "$GITHUB_OUTPUT" ;;
             2) echo "result=all_failed" >> "$GITHUB_OUTPUT" ;;
+            3) echo "result=maintenance" >> "$GITHUB_OUTPUT" ;;
             *) echo "result=fatal" >> "$GITHUB_OUTPUT"; exit "$status" ;;
           esac
 
@@ -74,7 +76,7 @@ jobs:
 
       - name: data 브랜치에 게시
         id: publish
-        if: ${{ success() && (steps.collect.outputs.result == 'success' || steps.collect.outputs.result == 'all_failed') }}
+        if: ${{ success() && contains(fromJSON('["success","all_failed","maintenance"]'), steps.collect.outputs.result) }}
         env:
           GH_TOKEN: ${{ github.token }}
         # 이력이 쌓이지 않도록 매번 커밋 하나짜리 브랜치로 덮어쓴다(force push).

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { fetchPlantXml, formatError, retryAfterMs, parseResponse } from './fetch-radiation.mjs';
+import { fetchPlantXml, formatError, retryAfterMs, parseResponse, detectMaintenance, maintenanceSuppressesAlert } from './fetch-radiation.mjs';
 import { renderSummary } from './summarize-radiation.mjs';
 
 const exec = promisify(execFile);
@@ -206,4 +206,49 @@ test('summary CLI appends to the Actions summary and handles fatal runs without 
     COLLECT_OUTCOME: 'failure', DEPLOYMENT_OUTCOME: 'skipped'
   } });
   assert.match(await readFile(summaryPath, 'utf8'), /데이터 게시: skipped/);
+});
+
+// 2026-12-19 실제 점검 안내 페이지와 같은 구조(값만 테스트용)
+const maintenancePage = (start, end) => `<!DOCTYPE html><html><head><meta charset="utf-8"><title>시스템 점검 안내</title></head>
+<body><main><h1>시스템 점검에 따른 서비스 일시 중단 안내</h1><section><h2>점검 일시</h2>
+<time>${start}</time> ~ <time>${end}</time></section></main></body></html>`;
+
+test('maintenance notice page is recognized with its period; other HTML is not', () => {
+  const m = detectMaintenance(maintenancePage('2026년 12월 19일(토) 04:00', '2026년 12월 19일(토) 24:00'));
+  assert.equal(m.period, '2026년 12월 19일(토) 04:00 ~ 2026년 12월 19일(토) 24:00');
+  assert.equal(m.endsAt, '2026-12-19T15:00:00.000Z');
+  assert.throws(() => parseResponse(maintenancePage('2026년 12월 19일(토) 04:00', '2026년 12월 19일(토) 24:00')),
+    /제공기관 시스템 점검 중 \(점검 일시: .*24:00\)/);
+  assert.equal(detectMaintenance('<html><head><title>Error</title></head></html>'), null);
+  assert.equal(detectMaintenance('<response><resultMsg>점검</resultMsg></response>'), null);
+  // 종료 1시간 뒤까지만 알림 생략, 종료 시각 모르면 처음 감지 후 24시간까지만
+  assert.equal(maintenanceSuppressesAlert(m, Date.parse('2026-12-19T15:59:00Z')), true);
+  assert.equal(maintenanceSuppressesAlert(m, Date.parse('2026-12-19T16:01:00Z')), false);
+  assert.equal(maintenanceSuppressesAlert({ endsAt: null, since: '2026-12-19T00:00:00Z' }, Date.parse('2026-12-19T23:00:00Z')), true);
+  assert.equal(maintenanceSuppressesAlert({ endsAt: null, since: '2026-12-19T00:00:00Z' }, Date.parse('2026-12-20T01:00:00Z')), false);
+});
+
+test('CLI: all plants under scheduled maintenance exit 3 (no alert); overdue maintenance exits 2', async t => {
+  const f = await fixture(t);
+  const args = ['--sample-dir', f.samples, '--out', f.output];
+  for (const code of ['WS', 'KR', 'SU', 'YK', 'UJ']) {
+    await writeFile(path.join(f.samples, `${code}.xml`), maintenancePage('2099년 1월 1일(목) 00:00', '2099년 1월 1일(목) 24:00'));
+  }
+  await assert.rejects(exec(process.execPath, [script, ...args], { env: f.env }), { code: 3 });
+  const data = JSON.parse(await readFile(f.output, 'utf8'));
+  assert.equal(data.plants.WS.ok, false);
+  assert.match(data.plants.WS.maintenance.period, /2099년/);
+  assert.ok(data.plants.WS.maintenance.since);
+
+  for (const code of ['WS', 'KR', 'SU', 'YK', 'UJ']) {
+    await writeFile(path.join(f.samples, `${code}.xml`), maintenancePage('2020년 1월 1일(수) 00:00', '2020년 1월 1일(수) 06:00'));
+  }
+  await assert.rejects(exec(process.execPath, [script, ...args], { env: f.env }), { code: 2 });
+});
+
+test('summary explains maintenance runs without the failure line', () => {
+  const data = { fetchedAt: 'x', plants: { WS: { ok: false, stale: true, stations: [{}], lastSuccessAt: 'y', error: '제공기관 시스템 점검 중' } } };
+  const s = renderSummary(data, { collectionResult: 'maintenance', collectOutcome: 'success', deploymentOutcome: 'success' });
+  assert.match(s, /시스템 점검 안내/);
+  assert.doesNotMatch(s, /실패 처리됩니다/);
 });

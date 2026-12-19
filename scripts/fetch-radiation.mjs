@@ -73,6 +73,12 @@ export function parseResponse(xml) {
   if (authMsg || (reasonCode && reasonCode !== '00')) {
     throw new Error(`게이트웨이 오류 ${reasonCode || ''} ${authMsg || firstTag(xml, 'errMsg') || ''}`.trim());
   }
+  const maintenance = detectMaintenance(xml);
+  if (maintenance) {
+    const err = new Error(`제공기관 시스템 점검 중${maintenance.period ? ` (점검 일시: ${maintenance.period})` : ''}`);
+    err.maintenance = maintenance;
+    throw err;
+  }
   const resultCode = firstTag(xml, 'resultCode');
   if (resultCode && !['00', '0', '0000'].includes(resultCode)) {
     throw new Error(`API 오류 ${resultCode} ${firstTag(xml, 'resultMsg') || ''}`.trim());
@@ -105,6 +111,41 @@ export function parseResponse(xml) {
     throw new Error(`응답에 측정값(<item>)이 없습니다. [응답 구조: ${describeResponse(xml)}]`);
   }
   return { stations, warnings };
+}
+
+// 제공기관이 XML 대신 "시스템 점검 안내" HTML을 정상 응답(200)으로 보내는 경우를 알아본다.
+// 2026-12-19 실제 사례: title "시스템 점검 안내", h1 "시스템 점검에 따른 서비스 일시 중단 안내",
+// <time> 두 개(시작·종료, 예: "2026년 12월 19일(토) 04:00").
+export function detectMaintenance(body) {
+  const text = String(body ?? '');
+  if (!/^\s*(<!doctype html|<html)/i.test(text)) return null;
+  const plain = s => decodeXmlEntities(s.replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
+  const all = tag => [...text.matchAll(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, 'g'))]
+    .map(m => plain(m[1])).filter(Boolean);
+  const notice = [...all('h1'), ...all('title')].find(t => t.includes('점검'));
+  if (!notice) return null;
+  const times = all('time').slice(0, 2).map(t => t.slice(0, 40));
+  return {
+    notice: notice.slice(0, 120),
+    period: times.join(' ~ ') || null,
+    endsAt: times.length >= 2 ? parseKstText(times[1]) : null
+  };
+}
+
+// "2026년 12월 19일(토) 24:00" 같은 한국 시각 문구 → ISO(UTC). 해석 못 하면 null.
+export function parseKstText(s) {
+  const m = String(s).match(/(\d{4})\s*[년.-]\s*(\d{1,2})\s*[월.-]\s*(\d{1,2})\D+?(\d{1,2}):(\d{2})/);
+  if (!m) return null;
+  const [, y, mo, d, h, mi] = m.map(Number);
+  return new Date(Date.UTC(y, mo - 1, d, h - 9, mi)).toISOString();
+}
+
+// 점검 안내가 실제 점검 기간 안에서만 실패 알림을 생략한다.
+// 종료 시각이 지나고 1시간 넘게 계속되거나, 종료 시각을 모르는 채 24시간 넘게 계속되면 다시 알린다.
+export function maintenanceSuppressesAlert(m, now = Date.now()) {
+  if (!m) return false;
+  if (m.endsAt) return now <= Date.parse(m.endsAt) + 60 * 60 * 1000;
+  return m.since ? now - Date.parse(m.since) <= 24 * 60 * 60 * 1000 : true;
 }
 
 // 측정값이 없을 때 원인을 볼 수 있도록 응답의 "구조"만 요약한다.
@@ -282,6 +323,11 @@ async function main() {
         stations: prevPlant?.stations || [],
         error: message
       };
+      if (err.maintenance) {
+        // 점검이 처음 감지된 시각을 이어받아, 종료 시각을 모를 때 경과 시간을 잴 수 있게 한다.
+        plants[code].maintenance = { ...err.maintenance,
+          since: prevPlant?.maintenance?.since || fetchedAt };
+      }
       console.error(`[${code}] 수신 실패: ${message}`);
     }
   }
@@ -312,8 +358,13 @@ async function main() {
       `ok_count=${okCount}\nfailed_count=${PLANT_CODES.length - okCount}\n`);
   }
 
-  // 전 본부 실패면 워크플로를 실패로 표시해 알림을 받게 한다(배포는 직전 값으로 계속 진행).
-  if (okCount === 0) process.exitCode = 2;
+  // 전 본부 실패면 워크플로를 실패로 표시해 알림을 받게 한다(게시는 직전 값으로 계속 진행).
+  // 단, 전 본부가 제공기관의 예고된 점검 안내를 받은 경우에는 알림 없이 끝낸다(종료 코드 3).
+  if (okCount === 0) {
+    const allMaintenance = PLANT_CODES.every(c => maintenanceSuppressesAlert(plants[c].maintenance, now.getTime()));
+    process.exitCode = allMaintenance ? 3 : 2;
+    if (allMaintenance) console.log('전 본부 제공기관 점검 중: 실패 알림을 생략합니다.');
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

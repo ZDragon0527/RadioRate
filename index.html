@@ -823,7 +823,8 @@
             ok: Boolean(p.ok),
             stale: Boolean(p.stale),
             lastSuccessAt: p.lastSuccessAt || null,
-            error: p.error || null
+            error: p.error || null,
+            maintenance: p.ok ? null : (p.maintenance || null)
           };
           state.plantData[code] = (p.stations || [])
             .filter(s => typeof s.value === 'number' && isFinite(s.value))
@@ -861,7 +862,10 @@
 
       const staleCount = PLANT_CODES.filter(isPlantStale).length;
       const base = 'text-xs font-medium px-2 py-0.5 rounded flex items-center gap-1.5 border ';
-      if (state.loadState === 'loading') {
+      if (state.loadState === 'ok' && maintenancePlants().length === PLANT_CODES.length) {
+        badge.className = base + 'bg-amber-500/20 text-amber-300 border-amber-400/30';
+        text.textContent = '제공기관 시스템 점검 중';
+      } else if (state.loadState === 'loading') {
         badge.className = base + 'bg-slate-500/20 text-slate-300 border-slate-400/30';
         text.textContent = '데이터 불러오는 중';
       } else if (state.loadState === 'error' || staleCount === PLANT_CODES.length) {
@@ -876,6 +880,11 @@
       }
     }
 
+    // 제공기관이 '시스템 점검 안내'를 보내 수집하지 못한 본부 목록
+    function maintenancePlants() {
+      return PLANT_CODES.filter(code => state.plantStatus[code]?.maintenance);
+    }
+
     function renderDataStatusBanner() {
       const el = document.getElementById('dataStatusBanner');
       if (!el) return;
@@ -888,6 +897,15 @@
           return `${PLANT_INFO[code].shortName}(${last ? '마지막 수집 ' + formatKst(last) : '수집 이력 없음'})`;
         });
         if (delayed.length) msg = `최신 측정 데이터 수신이 지연되고 있습니다: ${delayed.join(', ')}. 표시된 값은 마지막으로 수집된 값입니다.`;
+        const maint = maintenancePlants();
+        if (maint.length) {
+          const m = state.plantStatus[maint[0]].maintenance;
+          const who = maint.length === PLANT_CODES.length ? '' : `(${maint.map(c => PLANT_INFO[c].shortName).join(', ')}) `;
+          const lastTimes = maint.map(c => state.plantStatus[c].lastSuccessAt).filter(Boolean).sort();
+          msg = `데이터 제공기관의 시스템 점검으로 실시간 측정 데이터 제공이 일시 중단되었습니다${who ? ' ' + who.trim() : ''}.` +
+            (m.period ? ` 점검 일시: ${m.period}.` : '') +
+            ` 표시된 값은 점검 전 마지막으로 수집된 값${lastTimes.length ? '(' + formatKst(lastTimes.at(-1)) + ')' : ''}이며, 점검이 끝나면 자동으로 갱신됩니다.`;
+        }
       }
       if (!navigator.onLine) {
         msg = state.loadState === 'ok'
