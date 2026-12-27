@@ -24,9 +24,10 @@ on:
         type: boolean
         default: false
       simulate_unreachable:
-        description: '시험용: 1차 시도를 연결 실패로 처리해 재시도 동작 확인'
-        type: boolean
-        default: false
+        description: '시험용: 처음 몇 번의 시도를 연결 실패로 처리할지(재시도 동작 확인)'
+        type: choice
+        options: ['0', '1', '2']
+        default: '0'
   push:
     branches: [main]
 
@@ -51,7 +52,7 @@ jobs:
         with:
           service-key: ${{ secrets.RADIORATE_SERVICE_KEY }}
           final: false
-          simulate-unreachable: ${{ inputs.simulate_unreachable || false }}
+          simulate-unreachable: ${{ inputs.simulate_unreachable == '1' || inputs.simulate_unreachable == '2' }}
 
   collect-retry-1:
     name: 수집 재시도 (2차, 새 서버)
@@ -74,6 +75,7 @@ jobs:
         with:
           service-key: ${{ secrets.RADIORATE_SERVICE_KEY }}
           final: false
+          simulate-unreachable: ${{ inputs.simulate_unreachable == '2' }}
 
   collect-retry-2:
     name: 수집 재시도 (3차·마지막, 새 서버)
