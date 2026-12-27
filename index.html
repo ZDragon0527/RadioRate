@@ -614,7 +614,7 @@
     // =========================================================================
     const DATA_URL = 'https://raw.githubusercontent.com/ZDragon0527/RadioRate/data/radiation.json';
     const CLIENT_REFRESH_SEC = 300;              // 브라우저가 JSON을 다시 읽는 주기(수집 주기는 워크플로에서 결정)
-    const STALE_AFTER_MS = 60 * 60 * 1000;       // 마지막 수집 후 1시간이 지나면 '수신 지연' 표시(수집 주기 약 10분)
+    const STALE_AFTER_MS = 30 * 60 * 1000;       // 마지막 수집 성공 후 30분이 지나면 '수신 지연' 표시(수집 주기 약 10분)
     const NATURAL_MIN = 0.05;
     const NATURAL_MAX = 0.30;                    // 국내 평시 자연방사선 범위 상한(μSv/h)
     const PLANT_CODES = ['WS', 'KR', 'SU', 'YK', 'UJ'];
@@ -773,7 +773,14 @@
     function isPlantStale(code) {
       const st = state.plantStatus[code];
       if (!st || !st.lastSuccessAt) return true;
-      return !st.ok || (Date.now() - new Date(st.lastSuccessAt)) > STALE_AFTER_MS;
+      // 한두 번의 수집 실패(ok=false)만으로는 지연으로 보지 않고, 마지막 성공 후 경과 시간으로만 판단한다.
+      return (Date.now() - new Date(st.lastSuccessAt)) > STALE_AFTER_MS;
+    }
+
+    // 화면에 보이는 값을 실제로 받은 시각. fetchedAt은 실패한 시도에도 갱신되므로 쓰지 않는다.
+    function lastSuccessTime(plant = 'ALL') {
+      const codes = plant === 'ALL' ? PLANT_CODES : [plant];
+      return codes.map(c => state.plantStatus[c]?.lastSuccessAt).filter(Boolean).sort().at(-1) || null;
     }
 
     // 화면 표시용 측정소 이름: 감시기 명칭(ERMS)을 빼고, 이름이 없으면 내부 코드 대신 순번으로 표시
@@ -857,7 +864,7 @@
       const badge = document.getElementById('apiModeBadge');
       const text = document.getElementById('apiModeText');
       const timeEl = document.getElementById('lastUpdatedTime');
-      if (timeEl) timeEl.textContent = formatKst(state.fetchedAt);
+      if (timeEl) timeEl.textContent = formatKst(lastSuccessTime());
       if (!badge || !text) return;
 
       const staleCount = PLANT_CODES.filter(isPlantStale).length;
@@ -938,15 +945,16 @@
       return `${first} ~ ${sameDay ? last.slice(11) : last}`;
     }
 
-    // 서버가 데이터를 마지막으로 수집한 시각과 경과 시간. 1시간을 넘으면 강조해 오래된 값임을 알린다.
+    // 서버가 데이터를 마지막으로 수집하는 데 성공한 시각과 경과 시간. 30분을 넘으면 강조해 오래된 값임을 알린다.
     function renderCollectedAt() {
       const el = document.getElementById('heroCollectedAt');
       if (!el) return;
-      if (!state.fetchedAt) { el.textContent = '마지막 수집: -'; el.className = 'text-[11px] text-slate-400'; return; }
-      const ageMin = Math.max(0, Math.round((Date.now() - new Date(state.fetchedAt)) / 60000));
+      const collectedAt = lastSuccessTime(state.selectedPlant);
+      if (!collectedAt) { el.textContent = '마지막 수집: -'; el.className = 'text-[11px] text-slate-400'; return; }
+      const ageMin = Math.max(0, Math.round((Date.now() - new Date(collectedAt)) / 60000));
       const ageText = ageMin < 60 ? `${ageMin}분 전` : `${Math.floor(ageMin / 60)}시간 ${ageMin % 60}분 전`;
-      el.textContent = `마지막 수집: ${formatKst(state.fetchedAt)} (${ageText})`;
-      el.className = (Date.now() - new Date(state.fetchedAt)) > STALE_AFTER_MS
+      el.textContent = `마지막 수집: ${formatKst(collectedAt)} (${ageText})`;
+      el.className = (Date.now() - new Date(collectedAt)) > STALE_AFTER_MS
         ? 'text-[11px] font-semibold text-amber-300'
         : 'text-[11px] text-slate-400';
     }
