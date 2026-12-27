@@ -1,0 +1,133 @@
+name: 방사선량 수집·게시 1회 시도
+description: API 연결 확인 → 수집 → data 브랜치 게시. 마지막 시도가 아니면 실패해도 게시·알림 없이 다음 시도에 맡긴다.
+
+inputs:
+  service-key:
+    description: 공공데이터포털 인증키
+    required: true
+  final:
+    description: "마지막 시도면 'true' (전 본부 실패 시 직전 값을 게시하고 실패 알림)"
+    default: 'false'
+  simulate-unreachable:
+    description: "시험용: 'true'면 연결 실패로 처리"
+    default: 'false'
+
+outputs:
+  done:
+    description: "'true'면 게시까지 끝나 재시도가 필요 없음"
+    value: ${{ steps.done.outputs.done }}
+
+runs:
+  using: composite
+  steps:
+    - name: API 연결 확인
+      id: probe
+      # 연결되지 않는 러너에서는 본부마다 시간 초과를 기다리지 않고 바로 다음 러너로 넘긴다.
+      # 인증키 없이 연결만 보므로 HTTP 401 등 어떤 응답이든 오면 연결된 것이다. 마지막 시도는 확인 없이 수집한다.
+      shell: bash
+      env:
+        FINAL: ${{ inputs.final }}
+        SIMULATE: ${{ inputs.simulate-unreachable }}
+      run: |
+        reachable=false
+        if [ "$FINAL" = true ]; then
+          reachable=true
+        elif [ "$SIMULATE" = true ]; then
+          echo "시험: 연결 실패로 처리합니다."
+        else
+          for i in 1 2; do
+            code=$(curl -q -4 -sS -o /dev/null --connect-timeout 5 --max-time 15 -w '%{http_code}' \
+              https://apis.data.go.kr/B552041/radiorate/getradiorate) || true
+            echo "연결 확인 ${i}/2: http=${code}"
+            if [ "${code:-000}" != 000 ]; then reachable=true; break; fi
+          done
+        fi
+        echo "reachable=$reachable" >> "$GITHUB_OUTPUT"
+        if [ "$reachable" = false ]; then
+          echo "::notice::이 서버에서 API에 연결되지 않아 새 서버에서 다시 시도합니다."
+          echo "- API 연결 실패: 새 서버에서 재시도합니다." >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - uses: actions/setup-node@v4
+      if: ${{ steps.probe.outputs.reachable == 'true' }}
+      with:
+        node-version: 22
+
+    - name: 직전 수집본 가져오기
+      if: ${{ steps.probe.outputs.reachable == 'true' }}
+      # data 브랜치의 직전 파일로 24시간 추이를 이어 붙인다.
+      # data 브랜치가 아직 없으면(전환 첫 실행) 기존 Pages 사이트의 파일을 쓴다.
+      shell: bash
+      run: |
+        if git fetch --depth=1 origin data 2>/dev/null && git show FETCH_HEAD:radiation.json > prev.json; then
+          echo "직전 수집본: data 브랜치"
+        else
+          curl -fsSL --max-time 20 "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/data/radiation.json" -o prev.json \
+            && echo "직전 수집본: Pages 사이트" || echo '{}' > prev.json
+        fi
+
+    - name: 공공데이터포털 API 수집
+      id: collect
+      if: ${{ steps.probe.outputs.reachable == 'true' }}
+      env:
+        RADIORATE_SERVICE_KEY: ${{ inputs.service-key }}
+      # Exit 2 or 3 means a valid fallback JSON was written after all plants failed
+      # (3 = every plant returned the provider's scheduled-maintenance notice: no alert).
+      # Unexpected errors (including output-file errors) must stop publishing.
+      shell: bash
+      run: |
+        status=0
+        node scripts/fetch-radiation.mjs --prev prev.json --out out/radiation.json || status=$?
+        case "$status" in
+          0) echo "result=success" >> "$GITHUB_OUTPUT" ;;
+          2) echo "result=all_failed" >> "$GITHUB_OUTPUT" ;;
+          3) echo "result=maintenance" >> "$GITHUB_OUTPUT" ;;
+          *) echo "result=fatal" >> "$GITHUB_OUTPUT"; exit "$status" ;;
+        esac
+
+    - name: API 네트워크 진단
+      id: diagnostics
+      if: ${{ always() && (steps.collect.outputs.failed_count > 0 || steps.collect.outcome == 'failure') }}
+      continue-on-error: true
+      shell: bash
+      run: timeout 60 bash scripts/diagnose-api-network.sh
+
+    - name: data 브랜치에 게시
+      id: publish
+      if: ${{ success() && (contains(fromJSON('["success","maintenance"]'), steps.collect.outputs.result) || (inputs.final == 'true' && steps.collect.outputs.result == 'all_failed')) }}
+      env:
+        GH_TOKEN: ${{ github.token }}
+      # 이력이 쌓이지 않도록 매번 커밋 하나짜리 브랜치로 덮어쓴다(force push).
+      shell: bash
+      run: |
+        mkdir -p publish && cp out/radiation.json publish/
+        cd publish
+        git init -q -b data
+        git add radiation.json
+        git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+          commit -q -m "측정 데이터 $(jq -r '.fetchedAt' radiation.json)"
+        git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" data
+        echo "게시 완료: $(jq -r '.fetchedAt' radiation.json)"
+
+    - name: 완료 표시
+      id: done
+      if: ${{ success() && steps.publish.outcome == 'success' }}
+      shell: bash
+      run: echo "done=true" >> "$GITHUB_OUTPUT"
+
+    - name: 수집 및 게시 결과 요약
+      if: ${{ always() && steps.probe.outputs.reachable == 'true' }}
+      env:
+        COLLECTION_RESULT: ${{ steps.collect.outputs.result }}
+        COLLECT_OUTCOME: ${{ steps.collect.outcome }}
+        DEPLOYMENT_OUTCOME: ${{ steps.publish.outcome }}
+        DIAGNOSTICS_OUTCOME: ${{ steps.diagnostics.outcome }}
+      shell: bash
+      run: node scripts/summarize-radiation.mjs out/radiation.json
+
+    - name: 수집 실패 알림
+      if: ${{ always() && inputs.final == 'true' && steps.collect.outputs.result == 'all_failed' }}
+      shell: bash
+      run: |
+        echo "::error::5개 본부 모두 데이터 수집에 실패했습니다. API 수집 로그와 결과 요약에서 실패 사유·직전 값 보존 여부를 확인하세요."
+        exit 1
