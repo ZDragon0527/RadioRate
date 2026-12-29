@@ -1,0 +1,9 @@
+{
+  "install": "node --test scripts/fetch-radiation.test.mjs && bash -n scripts/diagnose-api-network.sh && if [ ! -d mobile/node_modules ] && getent hosts registry.npmjs.org >/dev/null 2>&1; then npm ci --prefix mobile --no-audit --no-fund; fi",
+  "terminals": [
+    {
+      "name": "Web Preview",
+      "command": "python3 -m http.server 8000"
+    }
+  ]
+}
